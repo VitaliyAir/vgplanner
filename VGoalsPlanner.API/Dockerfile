@@ -18,7 +18,13 @@ COPY VGoalsPlanner.Domain/VGoalsPlanner.Domain.csproj VGoalsPlanner.Domain/
 COPY VGoalsPlanner.Application/VGoalsPlanner.Application.csproj VGoalsPlanner.Application/
 COPY VGoalsPlanner.Infrastructure/VGoalsPlanner.Infrastructure.csproj VGoalsPlanner.Infrastructure/
 COPY VGoalsPlanner.API/VGoalsPlanner.API.csproj VGoalsPlanner.API/
-RUN dotnet restore VGoalsPlanner.API/VGoalsPlanner.API.csproj
+# Пакеты ClientSDK лежат в локальном фиде D:\Family\Developer\_packages, а он вне контекста сборки.
+# docker-compose передаёт его как build-контекст "packages" (additional_contexts); обычный docker build — так же:
+#   docker build --build-context packages=..\_packages -f VGoalsPlanner.API/Dockerfile .
+COPY --from=packages . /packages
+RUN dotnet restore VGoalsPlanner.API/VGoalsPlanner.API.csproj \
+    --source https://api.nuget.org/v3/index.json \
+    --source /packages
 
 COPY VGoalsPlanner.Domain/ VGoalsPlanner.Domain/
 COPY VGoalsPlanner.Application/ VGoalsPlanner.Application/
