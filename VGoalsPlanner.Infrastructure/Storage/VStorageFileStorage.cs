@@ -1,249 +1,257 @@
 using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
-using System.Text.Json;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VGoalsPlanner.Application.Abstractions.Services;
 using VGoalsPlanner.Domain.Abstractions;
 using VGoalsPlanner.Domain.Errors;
+using VStorage.Client;
+using VStorage.Client.Models;
 
 namespace VGoalsPlanner.Infrastructure.Storage
 {
     /// <summary>
-    /// Вложения в VStorageAPI v2: Bearer-токен пользователя (обмен в VStorageTokenProvider), у каждого пользователя
-    /// свой bucket, объекты private. Тела передаются потоком, без буферизации в памяти.
+    /// Вложения в VStorage через ClientSDK: у каждого пользователя свой bucket, объекты private, тела передаются потоком.
+    /// Порт и его ошибки не меняются (ADR-6); исключение SDK превращается в доменную ошибку здесь, поэтому выше
+    /// Infrastructure типов VStorage нет. `412` больше не «хранилище недоступно»: загрузка повторяется без
+    /// предусловия, а `409 key-exists` даёт доменный конфликт.
     /// </summary>
     public sealed class VStorageFileStorage(
-        HttpClient http,
-        VStorageTokenProvider tokens,
-        IMemoryCache cache,
+        VStorageClient client,
         IOptions<VStorageOptions> options,
+        IMemoryCache cache,
         ICurrentUserService currentUser,
         ILogger<VStorageFileStorage> logger) : IFileStorage
     {
+        private const int BucketCacheHours = 1;
+
         private static readonly Error TooLarge = new("VTask.AttachmentTooLarge", "Файл слишком большой для хранилища");
-        private static readonly Error MissingInStorage = new("VTask.AttachmentNotFound", "Файл вложения не найден в хранилище");
 
-        private sealed record BucketInfo(Guid Id, string Name, string? Role);
+        private static readonly Error MissingInStorage =
+            new("VTask.AttachmentNotFound", "Файл вложения не найден в хранилище");
 
-        private sealed record StoredObject(Guid Id);
+        private string BucketCacheKey => $"vstorage-bucket:{currentUser.UserId}";
 
         public async Task<Result<Guid>> UploadAsync(
             string key, string fileName, Stream content, string contentType, long? contentLength, CancellationToken cancellationToken)
         {
-            var token = await tokens.GetTokenAsync(cancellationToken);
-            if (token.IsFailure)
-            {
-                return Result.Failure<Guid>(token.Error);
-            }
+            // A 412 means the key already holds something; the retry without a precondition tells identical content (200)
+            // from other content (409). That needs the body again, so a stream that cannot be rewound keeps the outcome
+            // of the first attempt: a 412 is then reported as the domain conflict instead of "storage unavailable".
+            var canRetry = content.CanSeek;
+            var startPosition = canRetry ? content.Position : 0;
 
             try
             {
-                var bucket = await ResolveBucketAsync(token.Value, cancellationToken);
-                if (bucket.IsFailure)
+                var bucketId = await BucketIdAsync(cancellationToken);
+                try
                 {
-                    return Result.Failure<Guid>(bucket.Error);
+                    var first = await UploadAsync(bucketId, key, fileName, content, contentType, contentLength,
+                        canRetry ? UploadPrecondition.IfNoneMatch() : UploadPrecondition.None, cancellationToken);
+                    return first.Object.Id;
                 }
-
-                using var request = CreateRequest(
-                    HttpMethod.Put,
-                    $"api/v1/buckets/{bucket.Value}/objects?key={Uri.EscapeDataString(key)}&visibility=private",
-                    token.Value);
-                request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
-
-                var body = new StreamContent(content);
-                body.Headers.ContentType = MediaTypeHeaderValue.TryParse(contentType, out var parsed)
-                    ? parsed
-                    : new MediaTypeHeaderValue("application/octet-stream");
-                body.Headers.ContentDisposition = new ContentDispositionHeaderValue("attachment") { FileNameStar = fileName };
-                if (contentLength.HasValue)
+                catch (VStorageException exception) when (canRetry && exception.Status == (int)HttpStatusCode.PreconditionFailed)
                 {
-                    body.Headers.ContentLength = contentLength;
+                    logger.LogInformation(
+                        "VStorage upload of {Key} answered 412: retrying without the precondition", key);
+                    content.Seek(startPosition, SeekOrigin.Begin);
+                    var retry = await UploadAsync(bucketId, key, fileName, content, contentType, contentLength,
+                        UploadPrecondition.None, cancellationToken);
+                    return retry.Object.Id;
                 }
-                request.Content = body;
-
-                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-
-                if (response.IsSuccessStatusCode)
-                {
-                    var stored = await response.Content.ReadFromJsonAsync<StoredObject>(cancellationToken);
-                    return stored is { Id: var id } && id != Guid.Empty
-                        ? id
-                        : Result.Failure<Guid>(VTaskErrors.StorageUnavailable);
-                }
-
-                if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge)
-                {
-                    return Result.Failure<Guid>(TooLarge);
-                }
-
-                if (response.StatusCode == HttpStatusCode.NotFound)
-                {
-                    // bucket мог быть удалён — в следующий раз найдём или создадим заново
-                    cache.Remove(BucketCacheKey);
-                }
-
-                await LogFailureAsync("upload", key, response, cancellationToken);
-                return Result.Failure<Guid>(VTaskErrors.StorageUnavailable);
             }
-            catch (Exception exception) when (IsTransport(exception, cancellationToken))
+            catch (VStorageException exception)
             {
-                logger.LogError(exception, "VStorage upload of {Key} failed", key);
-                return Result.Failure<Guid>(VTaskErrors.StorageUnavailable);
+                return Result.Failure<Guid>(Translate(exception, StorageOperation.Upload, key));
             }
         }
 
         public async Task<Result<Stream>> OpenReadAsync(Guid objectId, CancellationToken cancellationToken)
         {
-            var token = await tokens.GetTokenAsync(cancellationToken);
-            if (token.IsFailure)
-            {
-                return Result.Failure<Stream>(token.Error);
-            }
-
             try
             {
-                using var request = CreateRequest(HttpMethod.Get, $"api/v1/objects/{objectId}/content", token.Value);
-                var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-
-                if (response.IsSuccessStatusCode)
-                {
-                    // Ответ закроется вместе с потоком, который отдаёт вызывающий.
-                    return await response.Content.ReadAsStreamAsync(cancellationToken);
-                }
-
-                using (response)
-                {
-                    await LogFailureAsync("download", objectId.ToString(), response, cancellationToken);
-                    return Result.Failure<Stream>(
-                        response.StatusCode == HttpStatusCode.NotFound ? MissingInStorage : VTaskErrors.StorageUnavailable);
-                }
+                var content = await client.Objects.OpenReadAsync(objectId, cancellationToken);
+                return new OwnedStream(content);
             }
-            catch (Exception exception) when (IsTransport(exception, cancellationToken))
+            catch (VStorageException exception)
             {
-                logger.LogError(exception, "VStorage download of {ObjectId} failed", objectId);
-                return Result.Failure<Stream>(VTaskErrors.StorageUnavailable);
+                return Result.Failure<Stream>(Translate(exception, StorageOperation.Read, objectId.ToString()));
             }
         }
 
         public async Task<Result> DeleteAsync(Guid objectId, CancellationToken cancellationToken)
         {
-            var token = await tokens.GetTokenAsync(cancellationToken);
-            if (token.IsFailure)
-            {
-                return Result.Failure(token.Error);
-            }
-
             try
             {
-                using var request = CreateRequest(HttpMethod.Delete, $"api/v1/objects/{objectId}", token.Value);
-                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-
-                if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotFound)
-                {
-                    return Result.Success();
-                }
-
-                await LogFailureAsync("delete", objectId.ToString(), response, cancellationToken);
-                return Result.Failure(VTaskErrors.StorageUnavailable);
+                await client.Objects.DeleteAsync(objectId, cancellationToken);
+                return Result.Success();
             }
-            catch (Exception exception) when (IsTransport(exception, cancellationToken))
+            catch (VStorageException exception) when (exception.Status == (int)HttpStatusCode.NotFound)
             {
-                logger.LogError(exception, "VStorage delete of {ObjectId} failed", objectId);
-                return Result.Failure(VTaskErrors.StorageUnavailable);
+                // Отсутствие объекта — не ошибка (порт обещает это).
+                return Result.Success();
+            }
+            catch (VStorageException exception)
+            {
+                return Result.Failure(Translate(exception, StorageOperation.Delete, objectId.ToString()));
             }
         }
 
-        private string BucketCacheKey => $"vstorage-bucket:{currentUser.UserId}";
+        private Task<UploadResult> UploadAsync(
+            Guid bucketId, string key, string fileName, Stream content, string contentType, long? contentLength,
+            UploadPrecondition precondition, CancellationToken cancellationToken) =>
+            client.Objects.UploadAsync(
+                bucketId,
+                new UploadRequest
+                {
+                    Content = content,
+                    Key = key,
+                    Visibility = Visibility.Private,
+                    ContentType = string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType,
+                    FileName = fileName,
+                    ContentLength = contentLength,
+                    Precondition = precondition
+                },
+                cancellationToken);
 
-        // Bucket пользователя: найти по имени среди своих, иначе создать (нужна клиентская роль bucket-creator).
-        private async Task<Result<Guid>> ResolveBucketAsync(string token, CancellationToken cancellationToken)
+        /// <summary>
+        /// Bucket пользователя: <c>PUT /buckets/{name}</c> находит или создаёт его одним идемпотентным вызовом (ADR-7),
+        /// поэтому гонки «список → создание» больше нет.
+        /// </summary>
+        private async Task<Guid> BucketIdAsync(CancellationToken cancellationToken)
         {
-            if (cache.TryGetValue(BucketCacheKey, out Guid cached) && cached != Guid.Empty)
+            if (currentUser.UserId != Guid.Empty
+                && cache.TryGetValue(BucketCacheKey, out Guid cached)
+                && cached != Guid.Empty)
             {
                 return cached;
             }
 
-            var name = options.Value.BucketName;
+            var ensured = await client.Buckets.EnsureBucketAsync(
+                options.Value.BucketName,
+                cancellationToken: cancellationToken);
 
-            var existing = await FindBucketAsync(token, name, cancellationToken);
-            if (existing.IsFailure)
+            if (ensured.Created)
             {
-                return Result.Failure<Guid>(existing.Error);
+                logger.LogInformation(
+                    "Created the VStorage bucket {Bucket} ({BucketId}) for {User}",
+                    options.Value.BucketName, ensured.Bucket.Id, currentUser.UserName);
             }
 
-            if (existing.Value is { } foundId)
-            {
-                cache.Set(BucketCacheKey, foundId, TimeSpan.FromHours(1));
-                return foundId;
-            }
-
-            using var create = CreateRequest(HttpMethod.Post, "api/v1/buckets", token);
-            create.Content = JsonContent.Create(new { name });
-            using var response = await http.SendAsync(create, cancellationToken);
-
-            if (response.StatusCode == HttpStatusCode.Created)
-            {
-                var bucket = await response.Content.ReadFromJsonAsync<BucketInfo>(cancellationToken);
-                if (bucket is not null)
-                {
-                    cache.Set(BucketCacheKey, bucket.Id, TimeSpan.FromHours(1));
-                    return bucket.Id;
-                }
-            }
-
-            if (response.StatusCode == HttpStatusCode.Forbidden)
-            {
-                logger.LogWarning(
-                    "User {UserId} may not create the VStorage bucket '{Bucket}': the client role bucket-creator of client 'vstorage' is missing",
-                    currentUser.UserId, name);
-                return Result.Failure<Guid>(VTaskErrors.StorageForbidden);
-            }
-
-            await LogFailureAsync("create-bucket", name, response, cancellationToken);
-            return Result.Failure<Guid>(VTaskErrors.StorageUnavailable);
+            cache.Set(BucketCacheKey, ensured.Bucket.Id, TimeSpan.FromHours(BucketCacheHours));
+            return ensured.Bucket.Id;
         }
 
-        private async Task<Result<Guid?>> FindBucketAsync(string token, string name, CancellationToken cancellationToken)
+        /// <summary>
+        /// Матрица ADR-6: код ответа решает, HTTP-статус — запасной вариант. Ошибки SDK, не связанные с настройкой,
+        /// логируются с code и requestId (тело ответа SDK не отдаёт).
+        /// </summary>
+        private Error Translate(VStorageException exception, StorageOperation operation, string subject)
         {
-            using var request = CreateRequest(HttpMethod.Get, "api/v1/buckets", token);
-            using var response = await http.SendAsync(request, cancellationToken);
-
-            if (!response.IsSuccessStatusCode)
+            if (exception is VStorageConfigurationException)
             {
-                await LogFailureAsync("list-buckets", name, response, cancellationToken);
-                return Result.Failure<Guid?>(VTaskErrors.StorageUnavailable);
+                logger.LogWarning("VStorage is not configured: {Message}", exception.Message);
+                return VTaskErrors.StorageUnavailable;
             }
 
-            var buckets = await response.Content.ReadFromJsonAsync<List<BucketInfo>>(cancellationToken) ?? [];
-            var match = buckets
-                .Where(b => string.Equals(b.Name, name, StringComparison.Ordinal))
-                .OrderByDescending(b => string.Equals(b.Role, "owner", StringComparison.OrdinalIgnoreCase))
-                .FirstOrDefault();
+            if (exception is VStorageUnavailableException)
+            {
+                logger.LogError(exception, "VStorage {Operation} {Subject} failed", operation, subject);
+                return VTaskErrors.StorageUnavailable;
+            }
 
-            return Result.Success<Guid?>(match?.Id);
-        }
-
-        private static HttpRequestMessage CreateRequest(HttpMethod method, string relativeUrl, string token)
-        {
-            var request = new HttpRequestMessage(method, relativeUrl);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            return request;
-        }
-
-        private async Task LogFailureAsync(string operation, string subject, HttpResponseMessage response, CancellationToken cancellationToken)
-        {
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
             logger.LogWarning(
-                "VStorage {Operation} {Subject} returned {Status}: {Body}",
-                operation, subject, (int)response.StatusCode, body.Length > 500 ? body[..500] : body);
+                "VStorage {Operation} {Subject} answered {Status} {Code}: {Detail} (request {RequestId})",
+                operation, subject, exception.Status, exception.Error.Code, exception.Error.Detail,
+                exception.Error.RequestId);
+
+            if (exception.Status == (int)HttpStatusCode.NotFound && operation == StorageOperation.Upload)
+            {
+                // bucket мог быть удалён — в следующий раз найдём или создадим заново.
+                cache.Remove(BucketCacheKey);
+            }
+
+            return exception.Status switch
+            {
+                (int)HttpStatusCode.Unauthorized => VTaskErrors.StorageUnavailable,
+                (int)HttpStatusCode.Forbidden => VTaskErrors.StorageForbidden,
+                (int)HttpStatusCode.NotFound when operation == StorageOperation.Read => MissingInStorage,
+                (int)HttpStatusCode.PreconditionFailed => VTaskErrors.AttachmentKeyTaken,
+                (int)HttpStatusCode.Conflict when operation == StorageOperation.Upload => VTaskErrors.AttachmentKeyTaken,
+                (int)HttpStatusCode.RequestEntityTooLarge => TooLarge,
+                _ => VTaskErrors.StorageUnavailable
+            };
         }
 
-        // Сетевые сбои, нечитаемый ответ и таймаут хранилища — "недоступно"; отмену запроса клиентом пробрасываем как есть.
-        private static bool IsTransport(Exception exception, CancellationToken cancellationToken)
-            => exception is HttpRequestException or JsonException
-               || (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested);
+        private enum StorageOperation
+        {
+            Upload,
+            Read,
+            Delete
+        }
+
+        /// <summary>
+        /// Тело открытого вложения; при Dispose закрывает и поток, и ответ SDK (<see cref="ObjectContent"/>), иначе
+        /// вызывающий освободил бы только одно из двух.
+        /// </summary>
+        private sealed class OwnedStream(ObjectContent content) : Stream
+        {
+            private readonly Stream _inner = content.Content;
+            private bool _disposed;
+
+            public override bool CanRead => _inner.CanRead;
+
+            public override bool CanSeek => _inner.CanSeek;
+
+            public override bool CanWrite => false;
+
+            public override long Length => _inner.Length;
+
+            public override long Position
+            {
+                get => _inner.Position;
+                set => _inner.Position = value;
+            }
+
+            public override void Flush() => _inner.Flush();
+
+            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                _inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+                _inner.ReadAsync(buffer, cancellationToken);
+
+            public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && !_disposed)
+                {
+                    _disposed = true;
+                    _inner.Dispose();
+                    content.Dispose();
+                }
+
+                base.Dispose(disposing);
+            }
+
+            public override async ValueTask DisposeAsync()
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    await _inner.DisposeAsync().ConfigureAwait(false);
+                    await content.DisposeAsync().ConfigureAwait(false);
+                }
+
+                await base.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 }

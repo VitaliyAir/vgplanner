@@ -239,6 +239,7 @@ namespace VGoalsPlanner.API.Controllers
             var code when code.Contains("NotFound") => NotFound(error),
             "VTask.AttachmentTooLarge" => StatusCode(StatusCodes.Status413PayloadTooLarge, error),
             "VTask.AttachmentLengthRequired" => StatusCode(StatusCodes.Status411LengthRequired, error),
+            "VTask.AttachmentKeyTaken" => StatusCode(StatusCodes.Status409Conflict, error),
             // 503, а не 403: UI показывает на 403 экран "нет доступа к приложению".
             "VTask.StorageUnavailable" or "VTask.StorageForbidden" => StatusCode(StatusCodes.Status503ServiceUnavailable, error),
             _ => BadRequest(error)

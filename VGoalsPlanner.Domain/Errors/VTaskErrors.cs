@@ -24,6 +24,11 @@ namespace VGoalsPlanner.Domain.Errors
             "VTask.AttachmentLengthRequired",
             "Не указан размер загружаемого файла");
 
+        /// <summary>Под этим ключом в хранилище уже лежит другой файл (409/412 от VStorage).</summary>
+        public static readonly Error AttachmentKeyTaken = new(
+            "VTask.AttachmentKeyTaken",
+            "Под этим ключом в хранилище уже есть другой файл");
+
         public static readonly Error StorageUnavailable = new(
             "VTask.StorageUnavailable",
             "Хранилище файлов недоступно или не настроено");

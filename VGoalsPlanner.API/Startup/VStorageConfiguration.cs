@@ -1,47 +1,41 @@
-using Microsoft.Extensions.Options;
 using VGoalsPlanner.API.Auth;
 using VGoalsPlanner.API.Options;
 using VGoalsPlanner.Application.Abstractions.Services;
 using VGoalsPlanner.Infrastructure.Storage;
+using VStorage.Client.Auth;
 
 namespace VGoalsPlanner.API.Startup
 {
     public static class VStorageConfiguration
     {
         /// <summary>
-        /// Вложения задач в VStorageAPI v2. Если раздел "VStorage" не заполнен (BaseUrl, секрет клиента),
-        /// приложение стартует как обычно, а операции с вложениями отвечают "хранилище недоступно или не настроено".
+        /// Вложения задач в VStorage. Транспорт, обмен токена, ретраи и таймауты принадлежат SDK
+        /// (VStorage.Client.Auth); здесь добавляются имя bucket'а и адаптер над клиентом SDK. Если раздел "VStorage"
+        /// не заполнен, приложение стартует как обычно, а операции с вложениями отвечают
+        /// "хранилище недоступно или не настроено".
         /// </summary>
         public static IServiceCollection AddVStorage(this IServiceCollection services, IConfiguration configuration)
         {
             services.AddMemoryCache();
             services.Configure<VStorageOptions>(configuration.GetSection(VStorageOptions.SectionName));
-            services.PostConfigure<VStorageOptions>(options =>
-            {
-                var authority = configuration["Authentication:Authority"];
-                if (string.IsNullOrWhiteSpace(options.TokenEndpoint) && !string.IsNullOrWhiteSpace(authority))
-                {
-                    options.TokenEndpoint = $"{authority.TrimEnd('/')}/protocol/openid-connect/token";
-                }
-            });
             services.Configure<AttachmentOptions>(configuration.GetSection(AttachmentOptions.SectionName));
 
-            // Docker: обмен токена идёт через внутренний адрес Keycloak (Authentication:InternalAuthority).
-            services.AddHttpClient<VStorageTokenProvider>(client => client.Timeout = TimeSpan.FromSeconds(30))
-                .ConfigurePrimaryHttpMessageHandler(() => KeycloakBackchannelHandler.Create(
-                    configuration["Authentication:Authority"], configuration["Authentication:InternalAuthority"]) ?? new SocketsHttpHandler());
-
-            services.AddHttpClient<IFileStorage, VStorageFileStorage>((serviceProvider, client) =>
+            // SDK читает раздел "VStorage"; адреса realm по-прежнему лежат в "Authentication".
+            services.AddVStorageClientWithUserTokens(configuration, options =>
             {
-                var settings = serviceProvider.GetRequiredService<IOptions<VStorageOptions>>().Value;
-
-                if (Uri.TryCreate(settings.BaseUrl.TrimEnd('/') + "/", UriKind.Absolute, out var baseAddress))
+                if (string.IsNullOrWhiteSpace(options.Authority))
                 {
-                    client.BaseAddress = baseAddress;
+                    options.Authority = configuration["Authentication:Authority"] ?? string.Empty;
                 }
 
-                client.Timeout = settings.Timeout;
+                if (string.IsNullOrWhiteSpace(options.InternalAuthority))
+                {
+                    options.InternalAuthority = configuration["Authentication:InternalAuthority"];
+                }
             });
+
+            services.AddSingleton<IUserAccessTokenAccessor, HttpUserAccessTokenAccessor>();
+            services.AddTransient<IFileStorage, VStorageFileStorage>();
 
             return services;
         }

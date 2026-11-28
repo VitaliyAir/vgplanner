@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
 using VGoalsPlanner.API.Auth;
+using VStorage.Client.Auth;
 
 namespace VGoalsPlanner.API.Startup
 {
