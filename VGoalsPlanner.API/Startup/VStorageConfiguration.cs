@@ -32,6 +32,11 @@ namespace VGoalsPlanner.API.Startup
                 {
                     options.InternalAuthority = configuration["Authentication:InternalAuthority"];
                 }
+
+                // Единственный источник истины — флаг realm: с дефолтом SDK (true) http-эндпоинт токена
+                // Development/Docker отвергается, и любое обращение к хранилищу падает как «не настроено».
+                options.RequireHttpsMetadata = configuration.GetValue<bool?>("Authentication:RequireHttpsMetadata")
+                    ?? options.RequireHttpsMetadata;
             });
 
             services.AddSingleton<IUserAccessTokenAccessor, HttpUserAccessTokenAccessor>();

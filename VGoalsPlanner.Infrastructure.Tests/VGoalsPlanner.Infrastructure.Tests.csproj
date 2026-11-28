@@ -25,6 +25,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\VGoalsPlanner.Infrastructure\VGoalsPlanner.Infrastructure.csproj" />
+    <!-- The storage registration lives in the API (Startup), and its flag propagation is under test. -->
+    <ProjectReference Include="..\VGoalsPlanner.API\VGoalsPlanner.API.csproj" />
   </ItemGroup>
 
   <ItemGroup>
