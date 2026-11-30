@@ -240,6 +240,9 @@ namespace VGoalsPlanner.API.Controllers
             "VTask.AttachmentTooLarge" => StatusCode(StatusCodes.Status413PayloadTooLarge, error),
             "VTask.AttachmentLengthRequired" => StatusCode(StatusCodes.Status411LengthRequired, error),
             "VTask.AttachmentKeyTaken" => StatusCode(StatusCodes.Status409Conflict, error),
+            // Клиентская ошибка хранилища (400/422) — не 503: запрос надо исправить, а не ждать.
+            "VTask.StorageInvalidRequest" => StatusCode(StatusCodes.Status400BadRequest, error),
+            "VTask.StorageConflict" => StatusCode(StatusCodes.Status409Conflict, error),
             // 503, а не 403: UI показывает на 403 экран "нет доступа к приложению".
             "VTask.StorageUnavailable" or "VTask.StorageForbidden" => StatusCode(StatusCodes.Status503ServiceUnavailable, error),
             _ => BadRequest(error)

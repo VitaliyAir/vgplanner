@@ -25,11 +25,6 @@ namespace VGoalsPlanner.Infrastructure.Storage
     {
         private const int BucketCacheHours = 1;
 
-        private static readonly Error TooLarge = new("VTask.AttachmentTooLarge", "Файл слишком большой для хранилища");
-
-        private static readonly Error MissingInStorage =
-            new("VTask.AttachmentNotFound", "Файл вложения не найден в хранилище");
-
         private string BucketCacheKey => $"vstorage-bucket:{currentUser.UserId}";
 
         public async Task<Result<Guid>> UploadAsync(
@@ -171,23 +166,7 @@ namespace VGoalsPlanner.Infrastructure.Storage
                 cache.Remove(BucketCacheKey);
             }
 
-            return exception.Status switch
-            {
-                (int)HttpStatusCode.Unauthorized => VTaskErrors.StorageUnavailable,
-                (int)HttpStatusCode.Forbidden => VTaskErrors.StorageForbidden,
-                (int)HttpStatusCode.NotFound when operation == StorageOperation.Read => MissingInStorage,
-                (int)HttpStatusCode.PreconditionFailed => VTaskErrors.AttachmentKeyTaken,
-                (int)HttpStatusCode.Conflict when operation == StorageOperation.Upload => VTaskErrors.AttachmentKeyTaken,
-                (int)HttpStatusCode.RequestEntityTooLarge => TooLarge,
-                _ => VTaskErrors.StorageUnavailable
-            };
-        }
-
-        private enum StorageOperation
-        {
-            Upload,
-            Read,
-            Delete
+            return StorageFailureMap.Map(exception, operation);
         }
 
         /// <summary>

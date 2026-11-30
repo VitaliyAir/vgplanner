@@ -29,6 +29,16 @@ namespace VGoalsPlanner.Domain.Errors
             "VTask.AttachmentKeyTaken",
             "Под этим ключом в хранилище уже есть другой файл");
 
+        /// <summary>VStorage отклонил сам запрос (400/422): это не сбой хранилища, пользователю нужно поправить данные.</summary>
+        public static readonly Error StorageInvalidRequest = new(
+            "VTask.StorageInvalidRequest",
+            "Хранилище отклонило запрос как некорректный");
+
+        /// <summary>Конкурентное изменение в VStorage (409 без более точного смысла): операцию нужно повторить.</summary>
+        public static readonly Error StorageConflict = new(
+            "VTask.StorageConflict",
+            "В хранилище параллельно изменились данные. Повторите операцию");
+
         public static readonly Error StorageUnavailable = new(
             "VTask.StorageUnavailable",
             "Хранилище файлов недоступно или не настроено");
