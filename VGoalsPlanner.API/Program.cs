@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using VGoalsPlanner.API.Http;
 using VGoalsPlanner.API.Startup;
 using VGoalsPlanner.Application;
 using VGoalsPlanner.Application.Abstractions.Data;
@@ -55,6 +56,10 @@ if (!app.Environment.IsProduction())
         }
     }
 }
+
+// Order matters: the correlation id first, so the exception handler and every log entry of the request carry it.
+app.UseMiddleware<CorrelationIdMiddleware>();
+app.UseMiddleware<UnhandledExceptionMiddleware>();
 
 app.UseAuthentication();
 app.UseAuthorization();
