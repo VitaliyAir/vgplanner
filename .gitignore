@@ -8,6 +8,11 @@ obj/
 *.user
 *.suo
 
+# DevOps
+*.mjs
+*.log
+docs/userguide/
+
 # Local secrets / configuration (never commit)
 secrets.json
 *.pfx
@@ -19,3 +24,7 @@ appsettings.Local.json
 Thumbs.db
 .DS_Store
 promts_history.txt
+
+# Sensitive test data (never commit): any path containing "data_sensitive"
+*data_sensitive*
+
