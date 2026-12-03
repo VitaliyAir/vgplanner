@@ -157,7 +157,7 @@ if (-not $SkipBuild) {
 # --- 5. Archive for the server ---------------------------------------------------------------
 
 $tarName = if ($apiVersion -eq $uiVersion) { "vapps-$apiVersion.tar" } else { "vapps-api$apiVersion-ui$uiVersion.tar" }
-$tarPath = Join-Path $dockerRoot (Join-Path 'DevOps' $tarName)
+$tarPath = Join-Path $dockerRoot (Join-Path 'releases' $tarName)
 
 $saveRefs = @()
 foreach ($name in $targets) {
@@ -166,6 +166,9 @@ foreach ($name in $targets) {
 }
 
 if (-not $SkipSave) {
+    if (-not $DryRun) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $tarPath) -Force | Out-Null
+    }
     Invoke-Step "docker save -> $tarPath" { docker save -o $tarPath $saveRefs }
 }
 
@@ -190,11 +193,12 @@ Write-Host ("Size: {0:N0} bytes" -f $size)
 Write-Host "SHA256: $hash"
 Write-Host ''
 Write-Host '--- Next ---' -ForegroundColor Cyan
-Write-Host "scp `"$tarPath`" root@155.212.168.28:/root/"
+Write-Host "ssh devops@155.212.168.28 `"mkdir -p ~/vapps/releases`""
+Write-Host "scp -i `"`$HOME/.ssh/vds_ed25519`" `"$tarPath`" devops@155.212.168.28:~/vapps/releases/"
 Write-Host ''
 Write-Host 'On the server:'
-Write-Host "sha256sum /root/$tarName        # expected $hash"
-Write-Host "docker load -i /root/$tarName"
+Write-Host "sha256sum ~/vapps/releases/$tarName        # expected $hash"
+Write-Host "docker load -i ~/vapps/releases/$tarName"
 Write-Host 'cd /home/devops/vapps/deploy'
 Write-Host ("docker compose up -d --force-recreate --pull never --no-build " + ($services -join ' '))
 Write-Host 'docker compose logs --since 3m vgplanner-api | grep -iE "migrat|fail"'
